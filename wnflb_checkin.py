@@ -176,27 +176,65 @@ def fetch_forum(session):
 # ========================= Cookie 读写 =========================
 
 def load_cookies(session, raw_cookie, cookie_file):
-    """把 cookie 载入 session。返回是否成功载入。"""
+    """
+    把 cookie 载入 session。返回是否成功载入。
+
+    ⚠️ 必须显式指定 domain/path，否则会埋下"登录成功但校验失败"的坑：
+    session.cookies.update({...}) 写入的是 domain="" 的 cookie，而服务器
+    Set-Cookie 下发的是 domain="www.wnflb2023.com" 的同名 cookie。requests 的
+    cookie jar 会认为这是**两个不同的 cookie**并存，发请求时 domain="" 的那个
+    排在前面，于是服务器收到的是**过期的旧值**，表现为"提交成功页却仍是游客"。
+    """
+    raw = None
     if raw_cookie:
-        session.cookies.update(parse_cookies(raw_cookie))
-        return True
-    if cookie_file and os.path.exists(cookie_file):
+        raw = parse_cookies(raw_cookie)
+    elif cookie_file and os.path.exists(cookie_file):
         try:
             with open(cookie_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict) and data:
-                session.cookies.update(data)
-                return True
+                raw = data
         except Exception as e:
             print(f"  [Cookie] 读取缓存失败: {e}")
-    return False
+
+    if not raw:
+        return False
+
+    cookie_host = urllib.parse.urlparse(BASE_URL).hostname or ""
+    for k, v in raw.items():
+        # 显式绑定到论坛域名，避免与服务器下发的同名 cookie 重复
+        session.cookies.set(k, v, domain=cookie_host, path="/")
+    return True
+
+
+def purge_stale_cookies(session):
+    """
+    登录前清掉本地载入的旧 cookie，只保留服务器本次会话必需的。
+
+    原因：旧 cookie（尤其 auth/saltkey/sid）会让服务器认为请求仍属于"上一个
+    已失效会话"，即使登录成功页返回了，后续请求仍可能带着旧的 auth 而被判游客。
+    登录流程本身会重新拿到全套 cookie，所以清空是安全的。
+    """
+    try:
+        session.cookies.clear()
+    except Exception:
+        pass
 
 
 def save_cookies(session, cookie_file):
+    """
+    保存 cookie。同名 cookie 以 domain 更具体的为准（服务器下发的覆盖本地载入的），
+    避免把过期的旧值写回缓存。
+    """
     if not cookie_file:
         return
     try:
-        data = {c.name: c.value for c in session.cookies}
+        picked = {}
+        for c in session.cookies:
+            prev = picked.get(c.name)
+            if prev is None or len(c.domain or "") > len(prev.domain or ""):
+                picked[c.name] = c
+        data = {name: c.value for name, c in picked.items()}
         with open(cookie_file, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         print(f"  [Cookie] 已保存到 {cookie_file}")
@@ -829,7 +867,20 @@ def main():
             send_notification("[签到失败] 需登录", f"时间:{now}\n错误:{msg}")
             sys.exit(1)
         print("[2] 使用账号密码登录 ...")
+        # 关键：登录前清掉本地载入的旧 cookie。
+        # 旧 cookie（尤其 auth/saltkey/sid）会让服务器把本次请求仍归到"上一个
+        # 已失效会话"，即使登录成功页返回了，后续请求带着旧 auth 仍被判游客。
+        # 登录流程本身会重新拿到全套 cookie，所以清空是安全的。
+        purge_stale_cookies(session)
         ok, msg = do_login(session, args.username, args.password)
+
+        # 兜底：若登录仍失败，用一个全新 session 再试一次（排除 session 状态污染）
+        if not ok and "次数过多" not in msg:
+            print(f"  [登录] 首次失败（{msg}），换全新会话重试一次 ...")
+            session = requests.Session()
+            session.headers.update(HEADERS)
+            ok, msg = do_login(session, args.username, args.password)
+
         if not ok:
             print(f"[FAIL] 登录失败: {msg}")
             send_notification("[签到失败] 登录失败", f"时间:{now}\n错误:{msg}")

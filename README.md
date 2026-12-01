@@ -197,6 +197,71 @@ Cookie 持久化依赖 `actions/cache`，而 cache 里存的是含登录会话�
 
 ## 变更记录
 
+### 2026-12-01（第三次）— 修复「已载入 Cookie 时登录必然失败」（Cookie domain 冲突）
+
+**现象**：前两次修复后，**不带本地 Cookie** 跑能成功，但 GitHub Actions 上
+（`[1] 已载入 Cookie` 分支）依旧失败：
+
+```
+[1] 已载入 Cookie，校验登录态 ...
+  -> Cookie 已过期
+[2] 使用账号密码登录 ...
+  [验证码] 第 1 张识别为 cVm8，预校验通过
+[登录] 第 1 轮失败: 登录失败（未进入登录态）
+```
+
+**根因：requests 的 cookie jar 里出现了同名不同 domain 的重复 cookie。**
+
+本地载入过期 Cookie 时用的是：
+
+```python
+session.cookies.update(data)          # <- 写入的 cookie domain = ""（空字符串）
+```
+
+而服务器登录成功后 `Set-Cookie` 下发的是 `domain=www.wnflb2023.com` 的同名 cookie。
+requests 认为这是**两个不同的 cookie**，并存不覆盖：
+
+```
+S5r8_2132_auth   x2  [('',                 'STALEauthVALUE'),
+                      ('www.wnflb2023.com', 'bff0tGQ2d%2F2XOU...')]
+S5r8_2132_sid    x2  [('',                 'STALEsid'),
+                      ('www.wnflb2023.com', 'EEVj3W')]
+```
+
+发请求时 domain="" 的那个排在前面，于是**服务器收到的是过期的旧 auth/saltkey/sid**，
+判定为游客 —— 即使登录接口已经返回了「欢迎您回来」的成功页。
+这就是「登录明明成功却报失败」的真正原因（不是海外 IP 风控）。
+
+**对照实验（同一份 cookie，两种写法）**：
+
+```
+旧写法 Cookie 头: S5r8_2132_saltkey=STALEsalt00; ... S5r8_2132_auth=STALEauthVALUE; ...
+                   ^ 仍是过期值，服务器判游客
+
+新写法 Cookie 头: S5r8_2132_saltkey=FRESH...; ... S5r8_2132_auth=FRESH...; ...
+                   ^ 服务器下发的新值生效，登录态正常
+```
+
+**修复**：
+
+1. **`load_cookies()` 显式绑定 domain**：用 `session.cookies.set(k, v, domain=<论坛主机>, path="/")`
+   代替 `session.cookies.update(dict)`，让本地 cookie 与服务器下发的落在同一 domain 下，
+   后者可以正常覆盖前者。
+2. **登录前 `purge_stale_cookies()`**：清掉本地载入的旧 cookie 再登录。
+   旧 `auth`/`saltkey`/`sid` 会让服务器把请求仍归到「上一个已失效会话」；
+   登录流程本身会重新拿到全套 cookie，清空是安全的。
+3. **`save_cookies()` 去重**：同名 cookie 优先保存 domain 更具体的（服务器下发的），
+   避免把过期值写回缓存、导致下次运行继续踩坑。
+4. **失败兜底**：登录失败时换一个全新 `requests.Session()` 再试一次，排除会话状态污染。
+
+**验证**：
+
+- 用真实捕获页面 + 构造的过期 cookie 做离线回归，9 项全通过；
+- 对照实验确认旧写法 Cookie 头确实带 `STALE`，新写法全部是新值；
+- 实跑两条路径均正常：
+  - **过期 Cookie 场景**（原失败场景）：`Cookie 已过期` -> 登录成功 -> 签到正常；
+  - **有效 Cookie 场景**：`Cookie 有效，直接签到` -> 跳过登录。
+
 ### 2026-12-01（第二次）— 修复「登录明明成功却报失败」
 
 **现象**：第一次修复后登录流程能跑通，但报错变成：

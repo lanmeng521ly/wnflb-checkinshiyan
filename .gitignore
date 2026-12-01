@@ -14,3 +14,7 @@ venv/
 
 # 本地记忆/身份（含工作记录，勿提交到公开仓库）
 .workbuddy/
+
+# 调试 dump（WNFLB_DEBUG=1 生成，含登录态，勿提交）
+debug_*.html
+debug_*.txt
