@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-福利吧论坛 (wnflb2023.com) 自动签到脚本
-=======================================
+福利吧论坛 (wnflb2023.com) 自动签到脚本 —— 2026-12 修复版
+==========================================================
 基于 Discuz! X3.4，支持两种认证方式：
-  1. 账号密码登录（自动处理验证码，ddddocr 识别）
+  1. 账号密码登录（自动识别并破解登录验证码，ddddocr 识别）
   2. 直接传入 Cookie（兼容旧方式）
 
-特性：
-  - 登录成功后把 Cookie 保存到本地/cache，下次优先复用
-  - Cookie 失效自动重新用账号密码登录（含验证码）
-  - 新 IP 登录需要验证码时自动拉取并识别（ddddocr）
-  - 支持 PushPlus / Server 酱 微信推送
-  - 论坛为 GBK 编码，已做兼容
+本次修复要点（对照 2026-12 线上实测）：
+  * 论坛已改为 UTF-8 输出（响应头 Content-Type: text/html; charset=utf-8）。
+    旧版强制按 GBK 解码，会抛 UnicodeDecodeError / 乱码，现已改为按 charset 自适应。
+  * 登录页现在【默认就带验证码】：HTML 里只有 <span id="seccode_XXXX"></span>
+    和 updateseccode('XXXX', ...) 调用，真正的 seccodehash 隐藏域由 JS 动态注入。
+    旧版第一步不带验证码直接 POST，服务端直接回“抱歉，验证码填写错误”，
+    且响应里【没有 auth 令牌】，于是旧版的二次挑战分支永远进不去 -> 登录必失败。
+    新版：解析 idhash -> 拉验证码图 -> ddddocr 识别 ->（可选）action=check 预校验
+    -> 带 seccodehash/seccodemodid/seccodeverify 提交。
+  * 实测字段组合：seccodehash + seccodeverify 是必需的；缺 seccodehash 会报
+    “验证码填写错误”，缺 seccodemodid 仍然可以登录成功。
+  * 保留旧版 auth 二次挑战分支作为兜底（万一论坛对某些 IP 又改回去）。
+  * 提示信息提取会先剥掉内联 <script>，不再把 JS 源码当错误信息打印出来。
+  * 识别“密码错误次数过多，请 15 分钟后重新登录”这类风控提示并立即停止，
+    避免继续尝试把账号锁得更久。
 
 环境变量：
   FORUM_USERNAME   账号
@@ -42,6 +51,11 @@ TIMEOUT = 30
 MAX_RETRIES = 3
 RETRY_DELAY = 5
 
+# 登录验证码：最多换几张图
+MAX_CAPTCHA_TRIES = 4
+# 整个登录流程最多重来几轮（每轮重新拉登录页，拿新的 formhash/loginhash/idhash）
+MAX_LOGIN_ROUNDS = 3
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -51,6 +65,24 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
+
+DEBUG = bool(os.environ.get("WNFLB_DEBUG"))
+
+
+def dbg(*args):
+    if DEBUG:
+        print("  [debug]", *args)
+
+
+def dump(name, text):
+    if not DEBUG:
+        return
+    try:
+        with open(name, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"  [debug] 已写出 {name}")
+    except OSError:
+        pass
 
 
 # ========================= 工具函数 =========================
@@ -71,22 +103,47 @@ def parse_cookies(raw):
     return cookies
 
 
+_CHARSET_RE = re.compile(r"charset\s*=\s*['\"]?([\w-]+)", re.I)
+_META_RE = re.compile(rb"<meta[^>]+charset\s*=\s*['\"]?([\w-]+)", re.I)
+
+
 def get_page_text(resp):
-    """优先按 GBK 解码（论坛是 GBK）"""
-    if resp.encoding and resp.encoding.lower() in ("gbk", "gb2312", "gb18030"):
-        return resp.text
-    try:
-        return resp.content.decode("gbk")
-    except (UnicodeDecodeError, LookupError):
-        resp.encoding = resp.apparent_encoding or "utf-8"
-        return resp.text
+    """
+    论坛已改为 UTF-8（响应头 charset=utf-8），但历史上是 GBK。
+    这里按：响应头 charset -> HTML meta charset -> utf-8 -> gbk 的顺序自适应解码，
+    并对每个候选编码做严格解码，避免旧版“无脑 GBK”造成的乱码/异常。
+    """
+    raw = resp.content or b""
+    candidates = []
+
+    m = _CHARSET_RE.search(resp.headers.get("Content-Type", "") or "")
+    if m:
+        candidates.append(m.group(1).lower())
+
+    m2 = _META_RE.search(raw[:4096])
+    if m2:
+        candidates.append(m2.group(1).decode("ascii", "ignore").lower())
+
+    candidates += ["utf-8", "gb18030", "gbk", "latin-1"]
+
+    seen = set()
+    for enc in candidates:
+        if not enc or enc in seen:
+            continue
+        seen.add(enc)
+        if enc in ("gb2312", "gbk"):
+            enc = "gb18030"
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
 
 
 def fetch_forum(session):
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            resp = session.get(FORUM_URL, timeout=TIMEOUT)
-            return resp
+            return session.get(FORUM_URL, timeout=TIMEOUT)
         except requests.RequestException as e:
             print(f"  [网络] 第 {attempt}/{MAX_RETRIES} 次请求失败: {e}")
             if attempt < MAX_RETRIES:
@@ -125,214 +182,231 @@ def save_cookies(session, cookie_file):
         print(f"  [Cookie] 保存失败: {e}")
 
 
+def check_logged_in(html):
+    """
+    检测页面是否处于登录态。
+    最可靠信号：页面 JS 里的 discuz_uid（游客为 '0'，登录后为真实 UID）。
+    """
+    m = re.search(r"discuz_uid\s*=\s*'(\d+)'", html)
+    if m:
+        return m.group(1) != "0"
+    if 'class="logout"' in html or "mod=logging&action=logout" in html:
+        return True
+    if 'name="username"' in html and 'name="password"' in html:
+        return False
+    return False
+
+
 def verify_login(session):
     """访问论坛首页，判断是否已登录。返回 (bool, html)"""
     resp = fetch_forum(session)
     if resp is None:
         return False, ""
     html = get_page_text(resp)
-    logged = check_logged_in(html)
-    return logged, html
-
-
-def check_logged_in(html):
-    """
-    检测页面是否处于登录态。
-    最可靠信号：页面 JS 里的 discuz_uid（游客为 '0'，登录后为真实 UID）。
-    用它能避免把访客页里的 fx_checkin 模块误判成已登录。
-    """
-    m = re.search(r"discuz_uid\s*=\s*'(\d+)'", html)
-    if m:
-        return m.group(1) != "0"
-    # 兜底：有登出链接视为已登录
-    if 'class="logout"' in html or "mod=logging&action=logout" in html:
-        return True
-    # 兜底：出现登录表单视为未登录
-    if 'name="username"' in html and 'name="password"' in html:
-        return False
-    return False
+    return check_logged_in(html), html
 
 
 def extract_message(html):
-    """提取 Discuz 提示信息页的正文（登录失败/成功提示、签到提示等）。"""
-    # 方式1: <div id="messagetext"> ... </div>
-    m = re.search(r'id="messagetext"[^>]*>(.*?)</div>\s*</div>', html, re.DOTALL)
-    if m:
-        t = re.sub(r"<[^>]+>", "", m.group(1)).strip()
-        if t:
-            return t
-    # 方式2: 通用 alert 文案 div
-    m = re.search(r'class="alert_(?:right|error|info)"[^>]*>(.*?)</div>', html, re.DOTALL)
-    if m:
-        return re.sub(r"<[^>]+>", "", m.group(1)).strip()
-    return ""
+    """提取 Discuz 提示页正文；先剥掉内联 <script>，避免把 JS 源码当消息。"""
+    body = re.sub(r"<script\b[^>]*>.*?</script>", " ", html, flags=re.DOTALL | re.I)
+
+    m = re.search(r'id="messagetext"[^>]*>(.*?)</div>\s*</div>', body, re.DOTALL)
+    if not m:
+        m = re.search(r'id="messagetext"[^>]*>(.*?)</div>', body, re.DOTALL)
+    if not m:
+        m = re.search(r'<em id="returnmessage[^"]*">(.*?)</em>', body, re.DOTALL)
+    if not m:
+        m = re.search(r'<!\[CDATA\[(.*?)\]\]>', body, re.DOTALL)
+    if not m:
+        return ""
+    text = re.sub(r"<[^>]+>", " ", m.group(1))
+    text = text.replace("&nbsp;", " ")
+    return re.sub(r"\s+", " ", text).strip()
 
 
-# ========================= 登录（账号密码） =========================
+# ========================= 验证码 =========================
 
-def fetch_login_page(session):
-    """GET 登录页，返回 (html, formhash, loginhash)"""
-    resp = session.get(LOGIN_PAGE_URL, timeout=TIMEOUT)
-    html = get_page_text(resp)
-    formhash_m = re.search(r'name="formhash"\s+value="([a-f0-9]+)"', html)
-    formhash = formhash_m.group(1) if formhash_m else None
-    # loginhash 在表单 action 的 URL 里
-    lh_m = re.search(r"loginhash=([A-Za-z0-9]+)", html)
-    loginhash = lh_m.group(1) if lh_m else None
-    return html, formhash, loginhash
+_OCR = None
+
+
+def get_ocr():
+    global _OCR
+    if _OCR is None:
+        try:
+            import ddddocr  # 仅在需要验证码时才 import
+        except ImportError:
+            print("  [验证码] 未安装 ddddocr，请先 pip install ddddocr")
+            return None
+        _OCR = ddddocr.DdddOcr(show_ad=False)
+    return _OCR
 
 
 def detect_captcha(html):
     """
     识别登录页/挑战页是否需要验证码，并提取关键参数。
-    支持两种形态：
-      A. 标准：misc.php?mod=seccode&update=<rand>&idhash=<hash>
-      B. 二次挑战（新 IP）：响应带 name="auth" 令牌
-         + updateseccode('IDHASH', ...) / <span id="seccode_IDHASH">
-    返回 dict: {needed, idhash, update, seccodehash, auth}
-    """
-    res = {
-        "needed": False,
-        "idhash": "",
-        "update": str(int(time.time() * 1000)),
-        "seccodehash": "",
-        "auth": "",
-    }
 
-    # auth 令牌（二次挑战，必须随登录一起提交）
-    am = re.search(r'name="auth"\s+value="([A-Za-z0-9%_./=+]+)"', html)
+    线上实测两种形态：
+      A. 桌面版：页面只有 <span id="seccode_XXXX"></span>
+         + updateseccode('XXXX', '<div class="rfm">...<sec>...</sec>...')
+         —— 真正的 seccodehash 隐藏域由 JS 从 misc.php?mod=seccode&action=update
+         的响应里注入，所以必须从 updateseccode / id="seccode_XXX" 里取 idhash。
+      B. 手机版(mobile=2)：HTML 里直接有 <input name="seccodehash" value="XXXX">
+    返回 dict: {needed, idhash, seccodehash, auth}
+    """
+    res = {"needed": False, "idhash": "", "seccodehash": "", "auth": ""}
+
+    am = re.search(r'name="auth"\s+value=["\']([^"\']+)["\']', html)
     if am:
         res["auth"] = am.group(1)
 
-    # idhash：优先 updateseccode('IDHASH', ...) 或 <span id="seccode_IDHASH">
-    ih = re.search(r"updateseccode\(\s*['\"]([A-Za-z0-9]+)['\"]", html)
-    if not ih:
-        ih = re.search(r'id="seccode_([A-Za-z0-9]+)"', html)
-    if not ih:
-        sm = re.search(
-            r"misc\.php\?mod=seccode&update=([^&\"']+)&idhash=([A-Za-z0-9]+)", html
-        )
+    # 手机版：隐藏域直接给出
+    sh = re.search(r'name="seccodehash"[^>]*value=["\']([A-Za-z0-9]+)["\']', html)
+    if not sh:
+        sh = re.search(r'value=["\']([A-Za-z0-9]+)["\'][^>]*name=["\']seccodehash', html)
+    if sh:
+        res["idhash"] = sh.group(1)
+
+    # 桌面版：updateseccode('IDHASH', ...) / <span id="seccode_IDHASH">
+    if not res["idhash"]:
+        ih = re.search(r"updateseccode\(\s*['\"]([A-Za-z0-9]+)['\"]", html)
+        if ih:
+            res["idhash"] = ih.group(1)
+    if not res["idhash"]:
+        ih = re.search(r'id=["\']seccode_([A-Za-z0-9]+)["\']', html)
+        if ih:
+            res["idhash"] = ih.group(1)
+    if not res["idhash"]:
+        ih = re.search(r'id=["\']seccodeverify_([A-Za-z0-9]+)["\']', html)
+        if ih:
+            res["idhash"] = ih.group(1)
+    if not res["idhash"]:
+        sm = re.search(r"misc\.php\?mod=seccode(?:&amp;|&)update=[^&\"']+(?:&amp;|&)idhash=([A-Za-z0-9]+)", html)
         if sm:
-            res["idhash"] = sm.group(2)
-            res["update"] = sm.group(1)
-    if ih and not res["idhash"]:
-        res["idhash"] = ih.group(1)
+            res["idhash"] = sm.group(1)
 
-    # 输入框 id 形如 seccodeverify_<idhash>
-    if not res["idhash"]:
-        sid = re.search(r'id="seccodeverify_([A-Za-z0-9]+)"', html)
-        if sid:
-            res["idhash"] = sid.group(1)
-    # 隐藏域 seccodehash
-    if not res["idhash"]:
-        sh = re.search(r'name="seccodehash"\s+value="([A-Za-z0-9]+)"', html)
-        if sh:
-            res["idhash"] = sh.group(1)
-
-    if not res["idhash"] and re.search(r'name="seccodeverify"', html):
-        res["idhash"] = "SkyV"  # 极端兜底
-
+    res["seccodehash"] = res["idhash"]
     if res["idhash"] or res["auth"]:
         res["needed"] = True
-
-    if res["idhash"]:
-        sh = re.search(r'name="seccodehash"\s+value="([A-Za-z0-9]+)"', html)
-        res["seccodehash"] = sh.group(1) if sh else res["idhash"]
-
     return res
 
 
-def extract_login_fields(html):
-    """从登录/挑战页提取 formhash、loginhash、auth（用于二次提交）。"""
-    fh = re.search(r'name="formhash"\s+value="([a-f0-9]+)"', html)
-    lh = re.search(r"loginhash=([A-Za-z0-9]+)", html)
-    auth = re.search(r'name="auth"\s+value="([A-Za-z0-9%_]+)"', html)
-    return (
-        fh.group(1) if fh else None,
-        lh.group(1) if lh else None,
-        auth.group(1) if auth else None,
-    )
-
-
-def solve_captcha(session, cap):
-    """
-    拉取验证码图片并用 ddddocr 识别。
-    多次重试（每次换一张新图），提高识别率。
-    返回识别出的验证码字符串，失败返回 None。
-    """
+def fetch_captcha_image(session, idhash):
+    """拉验证码图片。必须带同源 Referer，否则会被 WAF 返回 Access Denied。"""
+    url = f"{BASE_URL}/misc.php?mod=seccode&update={int(time.time() * 1000)}&idhash={idhash}"
     try:
-        import ddddocr  # 仅在需要验证码时才 import
-    except ImportError:
-        print("  [验证码] 未安装 ddddocr，请先 pip install ddddocr")
+        r = session.get(url, timeout=TIMEOUT, headers={"Referer": LOGIN_PAGE_URL})
+    except requests.RequestException as e:
+        print(f"  [验证码] 拉取图片异常: {e}")
         return None
-
-    ocr = ddddocr.DdddOcr(show_ad=False)
-    # 论坛/WAF 对 seccode 图片接口要求同源 Referer，否则返回 Access Denied
-    headers = {"Referer": LOGIN_PAGE_URL}
-    for attempt in range(1, 4):
-        try:
-            update = str(int(time.time() * 1000))
-            img_url = (
-                f"{BASE_URL}/misc.php?mod=seccode"
-                f"&update={update}&idhash={cap['idhash']}"
-            )
-            r = session.get(img_url, timeout=TIMEOUT, headers=headers)
-            # 校验确实是图片（PNG/JPEG 魔数），避免把 Access Denied 当图片识别
-            if r.status_code != 200 or len(r.content) < 100:
-                print(f"  [验证码] 第 {attempt} 次拉取图片失败(status={r.status_code}, len={len(r.content)})")
-                continue
-            if r.content[:4] not in (b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1"):
-                print(f"  [验证码] 第 {attempt} 次返回非图片(可能被拦截), len={len(r.content)}")
-                continue
-            code = ocr.classification(r.content).strip()
-            if code:
-                return code
-        except Exception as e:
-            print(f"  [验证码] 第 {attempt} 次识别异常: {e}")
-    return None
+    if r.status_code != 200 or len(r.content) < 100:
+        print(f"  [验证码] 拉取图片失败(status={r.status_code}, len={len(r.content)})")
+        return None
+    # 校验确实是图片（PNG/JPEG 魔数），避免把 Access Denied 当图片识别
+    if not (r.content.startswith(b"\x89PNG") or r.content.startswith(b"\xff\xd8\xff")):
+        print(f"  [验证码] 返回的不是图片(可能被拦截), len={len(r.content)}")
+        return None
+    return r.content
 
 
-def verify_captcha_code(session, cap, code):
+def check_captcha_code(session, idhash, code):
     """
-    调用 Discuz 验证码校验接口（action=check）。
-    浏览器在最终提交登录前会先发这个请求：它会校验验证码是否正确，
-    并在 cookie 里写入 seccode<idhash> 标记（登录提交时服务端据此判定验证码已通过）。
-    返回 True/False，仅作提示用，不阻断后续登录提交。
+    调 Discuz 验证码校验接口（浏览器在提交前会发）。
+    返回 True/False；它只用于提前筛掉识别错的图，不阻断后续提交。
     """
     url = (
         f"{BASE_URL}/misc.php?mod=seccode&action=check&inajax=1"
-        f"&modid=member::logging&idhash={cap['idhash']}&secverify={code}"
+        f"&modid=member::logging&idhash={idhash}&secverify={urllib.parse.quote(code)}"
     )
     try:
         r = session.get(
-            url,
-            timeout=TIMEOUT,
-            headers={
-                "Referer": LOGIN_PAGE_URL,
-                "X-Requested-With": "XMLHttpRequest",
-            },
+            url, timeout=TIMEOUT,
+            headers={"Referer": LOGIN_PAGE_URL, "X-Requested-With": "XMLHttpRequest"},
         )
-        txt = get_page_text(r)
-        # 论坛返回 <root><![CDATA[succeed]]></root> 表示验证码正确
-        ok = "succeed" in txt
-        return ok
-    except Exception as e:
+    except requests.RequestException as e:
         print(f"  [验证码] 校验接口异常: {e}")
-        return False
+        return None
+    return "succeed" in get_page_text(r)
+
+
+def acquire_captcha_code(session, cap):
+    """拉图 + ddddocr 识别 + 预校验，最多换 MAX_CAPTCHA_TRIES 张图。"""
+    ocr = get_ocr()
+    if ocr is None:
+        return None
+
+    idhash = cap["idhash"]
+    # 先按浏览器行为调一次 update（让服务端把验证码模板/会话准备好），失败不影响
+    try:
+        session.get(
+            f"{BASE_URL}/misc.php?mod=seccode&action=update&idhash={idhash}&inajax=1",
+            timeout=TIMEOUT,
+            headers={"Referer": LOGIN_PAGE_URL, "X-Requested-With": "XMLHttpRequest"},
+        )
+    except requests.RequestException:
+        pass
+
+    for attempt in range(1, MAX_CAPTCHA_TRIES + 1):
+        img = fetch_captcha_image(session, idhash)
+        if not img:
+            time.sleep(1)
+            continue
+        try:
+            code = (ocr.classification(img) or "").strip()
+        except Exception as e:
+            print(f"  [验证码] 第 {attempt} 次识别异常: {e}")
+            continue
+        if not code:
+            continue
+        ok = check_captcha_code(session, idhash, code)
+        if ok is True:
+            print(f"  [验证码] 第 {attempt} 张识别为 {code}，预校验通过")
+            return code
+        if ok is False:
+            print(f"  [验证码] 第 {attempt} 张识别为 {code}，预校验未通过，换图")
+            continue
+        # 校验接口不可用（返回 None）时，直接用识别结果去提交
+        print(f"  [验证码] 第 {attempt} 张识别为 {code}（未预校验）")
+        return code
+    return None
+
+
+# ========================= 登录 =========================
+
+def fetch_login_page(session):
+    """GET 登录页，返回 (html, formhash, loginhash, idhash)"""
+    try:
+        resp = session.get(LOGIN_PAGE_URL, timeout=TIMEOUT)
+    except requests.RequestException as e:
+        print(f"  [登录] 获取登录页失败: {e}")
+        return "", None, None, None
+    html = get_page_text(resp)
+
+    formhash = None
+    m = re.search(r'name="formhash"\s+value=["\']([a-f0-9]+)["\']', html)
+    if not m:
+        m = re.search(r'value=["\']([a-f0-9]+)["\'][^>]*name=["\']formhash', html)
+    if m:
+        formhash = m.group(1)
+
+    loginhash = None
+    m = re.search(r"loginhash=([A-Za-z0-9]+)", html)
+    if m:
+        loginhash = m.group(1)
+
+    cap = detect_captcha(html)
+    return html, formhash, loginhash, cap["idhash"]
 
 
 def _submit_login(session, formhash, loginhash, username="", password="",
-                  seccode="", auth="", seccodehash="", challenge=False):
+                  cap=None, seccode="", auth="", challenge=False):
     """
     执行一次登录 POST。返回 (ok, msg, resp_html)。
 
-    challenge=True 时按 Discuz「二次验证码挑战」提交：
-      - 凭据已由第一次提交的 auth 令牌在服务端关联，无需重复发送账号密码
-      - 字段集对齐浏览器真实成功包：formhash/referer/auth/questionid/answer/
-        seccodehash/seccodemodid=member::logging/seccodeverify
-      - 登录 URL 带 &inajax=1
-      - auth 调用方需先用 urllib.parse.unquote 还原，再由本函数统一按
-        form-urlencoded 编码（与浏览器/真实 curl 字节级一致）
+    challenge=True 时走 Discuz 旧的「二次验证码挑战」：
+      - 凭据已由第一次提交的 auth 令牌在服务端关联，无需重发账号密码
+      - 字段：formhash/referer/auth/questionid/answer/
+              seccodehash/seccodemodid=member::logging/seccodeverify
+      - URL 带 &inajax=1
     """
     if challenge:
         data = {
@@ -341,7 +415,7 @@ def _submit_login(session, formhash, loginhash, username="", password="",
             "auth": auth,
             "questionid": "0",
             "answer": "",
-            "seccodehash": seccodehash or "",
+            "seccodehash": (cap or {}).get("seccodehash", "") or "",
             "seccodemodid": "member::logging",
             "seccodeverify": seccode,
         }
@@ -356,10 +430,12 @@ def _submit_login(session, formhash, loginhash, username="", password="",
             "answer": "",
             "cookietime": "2592000",
         }
+        # 关键修复：登录页带验证码时，必须同时提交 seccodehash + seccodeverify。
+        # 只提交 seccodeverify（缺 seccodehash）服务端会直接判“验证码填写错误”。
         if seccode:
+            data["seccodehash"] = (cap or {}).get("seccodehash") or (cap or {}).get("idhash") or ""
+            data["seccodemodid"] = "member::logging"
             data["seccodeverify"] = seccode
-            if seccodehash:
-                data["seccodehash"] = seccodehash
 
     login_url = (
         f"{BASE_URL}/member.php?mod=logging&action=login"
@@ -367,136 +443,136 @@ def _submit_login(session, formhash, loginhash, username="", password="",
     )
     if challenge:
         login_url += "&inajax=1"
+
     try:
         r = session.post(
-            login_url,
-            data=data,
-            timeout=TIMEOUT,
-            allow_redirects=True,
-            headers={"Referer": LOGIN_PAGE_URL},
+            login_url, data=data, timeout=TIMEOUT,
+            allow_redirects=True, headers={"Referer": LOGIN_PAGE_URL},
         )
     except requests.RequestException as e:
         return False, f"登录请求异常: {e}", ""
 
     txt = get_page_text(r)
+    dump("debug_login_resp.html", txt)
     msg = extract_message(txt)
-    if not msg:
-        # inajax=1 时消息在 CDATA 里
-        cdata = re.search(r"<!\[CDATA\[(.*?)\]\]>", txt, re.DOTALL)
-        if cdata:
-            msg = re.sub(r"<[^>]+>", "", cdata.group(1)).strip()
 
-    # 仍被要求验证码（验证码错误等）
-    if "请输入验证码" in txt and "auth=" in txt:
-        return False, (msg or "验证码不正确，请重试"), txt
-
-    # 权威校验：访问首页看 discuz_uid 是否为真实 UID
+    # 权威判定：访问首页看 discuz_uid
     logged, _ = verify_login(session)
     if logged:
-        # 成功页提示区含内联 JS，extract_message 会抽到脏文本，统一用干净文案
         return True, "登录成功", txt
-    # 密码/用户名错误等明确失败
-    if msg and ("密码" in msg or "用户名" in msg):
-        return False, f"登录失败: {msg}", txt
     return False, (msg or "登录失败（未进入登录态）"), txt
+
+
+def is_rate_limited(msg):
+    return ("次数过多" in msg) or ("15 分钟" in msg) or ("15分钟" in msg)
+
+
+def is_captcha_error(msg):
+    return "验证码" in msg and ("错误" in msg or "不正确" in msg or "填写" in msg)
 
 
 def do_login(session, username, password):
     """
-    账号密码登录（含新 IP 二次验证码挑战）。
-    成功返回 (True, 消息)，失败返回 (False, 消息)。
+    账号密码登录。
+    新流程（2026-12 实测）：登录页默认带验证码，先识别再提交。
+    保留 auth 二次挑战作为兜底。
     """
-    print("  [登录] 获取登录页 ...")
-    html, formhash, loginhash = fetch_login_page(session)
-    if not formhash or not loginhash:
-        return False, "无法解析登录页(formhash/loginhash 缺失)"
+    last_msg = "未知错误"
 
-    # 首次尝试：无验证码直接提交（老 IP / 已信任环境通常直接成功）
-    ok, msg, resp_html = _submit_login(
-        session, formhash, loginhash, username, password, None, None
-    )
-    if ok:
-        return True, "登录成功"
-
-    # 被验证码挑战：从第一次提交的响应里直接解析挑战页（auth 由本次响应给出）。
-    # 关键：auth 在 HTML 里可能以 %2F 形式存在（含 /），需先 unquote 还原，
-    # 再交给 _submit_login 统一按 form-urlencoded 编码，否则会被二次编码导致
-    # 服务端认不出令牌、报“密码空或包含非法字符”。
-    chtml = resp_html or ""
-    c_fh, c_lh, auth = extract_login_fields(chtml)
-    auth = urllib.parse.unquote(auth) if auth else None
-    if not auth:
-        am = re.search(r"auth=([A-Za-z0-9%_./=+]+)", chtml)
-        auth = urllib.parse.unquote(am.group(1)) if am else None
-    if not auth:
-        return False, msg  # 真失败（密码错等），msg 已是原因
-
-    # 若挑战页字段没解析全，带 auth 重新拉一次，并从页面里取最新的 auth（同样 unquote）
-    cap = detect_captcha(chtml)
-    if not (c_fh and c_lh and cap["needed"] and cap["idhash"]):
-        print("  [登录] 触发验证码挑战，重新获取挑战页 ...")
-        try:
-            r = session.get(
-                f"{BASE_URL}/member.php",
-                params={"mod": "logging", "action": "login", "auth": auth},
-                timeout=TIMEOUT,
-                headers={"Referer": LOGIN_PAGE_URL},
-            )
-            chtml = get_page_text(r)
-            c_fh, c_lh, c_auth = extract_login_fields(chtml)
-            auth = urllib.parse.unquote(c_auth) if c_auth else auth
-            cap = detect_captcha(chtml)
-        except requests.RequestException as e:
-            return False, f"获取挑战页异常: {e}"
-
-    if not (c_fh and c_lh):
-        return False, "验证码挑战页未解析出 formhash/loginhash"
-    if not cap["needed"] or not cap["idhash"]:
-        return False, f"验证码挑战页未解析出验证码(idhash 缺失): {msg}"
-
-    # 二次挑战提交（不带账号密码，凭据由 auth 关联）。最多 3 次换图重试；
-    # 若仍报凭据缺失（auth 失效 / 编码问题），则重拉挑战页拿新 auth 再试。
-    last_msg = "验证码识别失败"
-    for attempt in range(1, 4):
-        print(f"  [登录] 验证码 idhash={cap['idhash']}，ddddocr 识别中(第{attempt}次) ...")
-        code = solve_captcha(session, cap)
-        if not code:
-            return False, "验证码识别失败，请检查 ddddocr 或手动处理"
-
-        # 调用验证码校验接口（设置 seccode cookie，确认识别是否正确）
-        if not verify_captcha_code(session, cap, code):
-            print(f"  [登录] 第 {attempt} 次验证码校验未通过，换新图重试 ...")
+    for rnd in range(1, MAX_LOGIN_ROUNDS + 1):
+        print(f"  [登录] 获取登录页(第{rnd}轮) ...")
+        html, formhash, loginhash, _ = fetch_login_page(session)
+        dump("debug_login_page.html", html)
+        if not formhash or not loginhash:
+            last_msg = "无法解析登录页(formhash/loginhash 缺失)"
+            print(f"  [登录] {last_msg}")
+            time.sleep(2)
             continue
 
-        ok2, last_msg, _ = _submit_login(
-            session, c_fh, c_lh, username, password, code, auth,
-            cap["seccodehash"], challenge=True,
+        cap = detect_captcha(html)
+        print(f"  [登录] formhash={formhash} loginhash={loginhash} "
+              f"验证码={'需要(idhash=' + cap['idhash'] + ')' if cap['needed'] else '不需要'}")
+
+        seccode = ""
+        if cap["needed"]:
+            seccode = acquire_captcha_code(session, cap)
+            if not seccode:
+                last_msg = "验证码识别失败"
+                print(f"  [登录] {last_msg}，重新拉登录页重试 ...")
+                continue
+
+        ok, msg, resp_html = _submit_login(
+            session, formhash, loginhash, username, password, cap, seccode
         )
-        if ok2:
-            return True, "登录成功(已通过验证码)"
-        # 验证码不正确则换新图重试
-        if "验证码" in last_msg and ("不正确" in last_msg or "错误" in last_msg):
-            print(f"  [登录] 第 {attempt} 次验证码不正确，换新图重试 ...")
+        if ok:
+            return True, "登录成功（验证码已通过）" if seccode else "登录成功"
+
+        last_msg = msg
+        print(f"  [登录] 第 {rnd} 轮失败: {msg}")
+
+        # 风控锁定：立刻停止，避免把账号锁得更久
+        if is_rate_limited(msg):
+            return False, msg
+
+        # 兜底：旧版 auth 二次挑战（万一论坛对某些 IP 又改回去）
+        if not seccode:
+            auth = cap.get("auth") or ""
+            if not auth:
+                am = re.search(r'name="auth"\s+value=["\']([^"\']+)["\']', resp_html or "")
+                auth = am.group(1) if am else ""
+            if auth:
+                print("  [登录] 检测到 auth 二次挑战，走兼容分支 ...")
+                ok2, msg2 = _do_challenge_login(session, auth)
+                if ok2:
+                    return True, msg2
+                last_msg = msg2
+                if is_rate_limited(msg2):
+                    return False, msg2
+                continue
+
+        # 验证码错误 -> 下一轮重新拉登录页（新的 idhash）再识别
+        if seccode and is_captcha_error(msg):
+            print("  [登录] 验证码未通过，重新识别 ...")
+            time.sleep(1)
             continue
-        # 凭据缺失（auth 失效）：重拉挑战页获取新 auth 重试一次
-        if "密码" in last_msg or "用户名" in last_msg:
-            print(f"  [登录] 第 {attempt} 次疑似凭据缺失，重拉挑战页重试 ...")
-            try:
-                r = session.get(
-                    f"{BASE_URL}/member.php",
-                    params={"mod": "logging", "action": "login", "auth": auth},
-                    timeout=TIMEOUT, headers={"Referer": LOGIN_PAGE_URL},
-                )
-                chtml = get_page_text(r)
-                c_fh, c_lh, c_auth = extract_login_fields(chtml)
-                auth = urllib.parse.unquote(c_auth) if c_auth else auth
-                cap = detect_captcha(chtml)
-            except requests.RequestException:
-                pass
-            continue
-        # 其他失败不再重试
-        return False, last_msg
+
+        # 其它失败（密码错误等）：重试无意义，直接返回
+        return False, msg
+
     return False, last_msg
+
+
+def _do_challenge_login(session, auth):
+    """旧版 auth 二次验证码挑战（兜底分支）。"""
+    try:
+        r = session.get(
+            f"{BASE_URL}/member.php",
+            params={"mod": "logging", "action": "login", "auth": auth},
+            timeout=TIMEOUT, headers={"Referer": LOGIN_PAGE_URL},
+        )
+    except requests.RequestException as e:
+        return False, f"获取挑战页异常: {e}"
+
+    chtml = get_page_text(r)
+    dump("debug_challenge_page.html", chtml)
+    fh = re.search(r'name="formhash"\s+value=["\']([a-f0-9]+)["\']', chtml)
+    lh = re.search(r"loginhash=([A-Za-z0-9]+)", chtml)
+    auth2 = re.search(r'name="auth"\s+value=["\']([^"\']+)["\']', chtml)
+    if auth2:
+        auth = urllib.parse.unquote(auth2.group(1))
+    cap = detect_captcha(chtml)
+    if not (fh and lh and cap["needed"]):
+        return False, "验证码挑战页解析失败"
+
+    code = acquire_captcha_code(session, cap)
+    if not code:
+        return False, "验证码识别失败"
+
+    ok, msg, _ = _submit_login(
+        session, fh.group(1), lh.group(1), cap=cap, seccode=code,
+        auth=auth, challenge=True,
+    )
+    return ok, msg
 
 
 # ========================= 签到 =========================
@@ -520,14 +596,11 @@ def do_checkin(session, formhash, fx_formhash):
         f"{BASE_URL}/plugin.php?id=fx_checkin:checkin"
         f"&formhash={formhash}&{fx_formhash}&inajax=1"
     )
-    headers = {
-        "Referer": FORUM_URL,
-        "X-Requested-With": "XMLHttpRequest",
-    }
+    headers = {"Referer": FORUM_URL, "X-Requested-With": "XMLHttpRequest"}
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             resp = session.get(url, timeout=TIMEOUT, headers=headers)
-            return resp.text
+            return get_page_text(resp)
         except requests.RequestException as e:
             print(f"  [签到] 第 {attempt}/{MAX_RETRIES} 次请求失败: {e}")
             if attempt < MAX_RETRIES:
@@ -538,10 +611,11 @@ def do_checkin(session, formhash, fx_formhash):
 def parse_result(text):
     if text is None:
         return False, "网络请求失败"
-    cdata = re.search(r"<!\[CDATA\[(.*?)\]\]>", text, re.DOTALL)
-    content = cdata.group(1) if cdata else text
-    clean = re.sub(r"<[^>]+>", " ", content).strip()
-    clean = re.sub(r"\s+", " ", clean)
+    body = re.sub(r"<script\b[^>]*>.*?</script>", " ", text, flags=re.DOTALL | re.I)
+    cdata = re.search(r"<!\[CDATA\[(.*?)\]\]>", body, re.DOTALL)
+    content = cdata.group(1) if cdata else body
+    clean = re.sub(r"<[^>]+>", " ", content)
+    clean = re.sub(r"\s+", " ", clean).strip()
 
     if "签到成功" in clean:
         rank = re.search(r"第\s*(\d+)\s*个", clean)
@@ -594,22 +668,32 @@ def inspect_login():
     """仅拉取登录页并打印解析结果，用于排查（无需账号密码）。"""
     session = requests.Session()
     session.headers.update(HEADERS)
-    html, formhash, loginhash = fetch_login_page(session)
-    cap = detect_captcha(html)
     print("=== 登录页解析结果 ===")
-    print(f"  可访问: {bool(html)}")
-    print(f"  formhash : {formhash}")
-    print(f"  loginhash: {loginhash}")
-    print(f"  需要验证码: {cap['needed']}")
+    html, formhash, loginhash, idhash = fetch_login_page(session)
+    cap = detect_captcha(html)
+    print(f"  页面长度   : {len(html)}")
+    print(f"  formhash   : {formhash}")
+    print(f"  loginhash  : {loginhash}")
+    print(f"  需要验证码 : {cap['needed']}")
+    print(f"  idhash     : {cap['idhash']}")
+    print(f"  seccodehash: {cap['seccodehash']}")
+    print(f"  auth 令牌  : {cap['auth'] or '(无，说明不是旧版二次挑战流程)'}")
     if cap["needed"]:
-        print(f"  idhash   : {cap['idhash']}")
-        print(f"  seccodehash: {cap['seccodehash']}")
+        img = fetch_captcha_image(session, cap["idhash"])
+        if img:
+            print(f"  验证码图片 : {len(img)} 字节，魔数 {img[:4]!r}")
+            ocr = get_ocr()
+            if ocr:
+                code = (ocr.classification(img) or "").strip()
+                print(f"  OCR 识别   : {code}")
+                print(f"  预校验     : {check_captcha_code(session, cap['idhash'], code)}")
+        else:
+            print("  验证码图片 : 拉取失败")
     print("======================")
 
 
 def mark_refreshed():
-    """重新登录成功并已写盘时，向 GitHub Actions 输出 refreshed=true，
-    通知 workflow 删除旧缓存并保存新 Cookie（避免缓存累积 / 过期不更新）。"""
+    """重新登录成功并已写盘时，向 GitHub Actions 输出 refreshed=true。"""
     p = os.environ.get("GITHUB_OUTPUT")
     if p:
         try:
@@ -630,9 +714,12 @@ def main():
     parser.add_argument("--cookie-file", default=os.environ.get("COOKIE_FILE", "cookies.json"),
                         help="Cookie 缓存文件路径（默认 cookies.json）")
     parser.add_argument("--no-save", action="store_true", help="不保存 Cookie")
-    parser.add_argument("--mode", default="万能福利吧签到", help="签到模式标签(万能福利吧签到/万能福利吧补签)")
+    parser.add_argument("--mode", default="万能福利吧签到",
+                        help="签到模式标签(万能福利吧签到/万能福利吧补签)")
     parser.add_argument("--inspect", action="store_true",
                         help="仅解析登录页并打印结果后退出")
+    parser.add_argument("--force-login", action="store_true",
+                        help="忽略本地 Cookie，强制走账号密码登录")
     args = parser.parse_args()
 
     if args.inspect:
@@ -650,7 +737,7 @@ def main():
 
     html = None
     # 1) 尝试用缓存/Cookie 直接登录
-    if load_cookies(session, args.cookie, args.cookie_file):
+    if not args.force_login and load_cookies(session, args.cookie, args.cookie_file):
         print("[1] 已载入 Cookie，校验登录态 ...")
         logged, html = verify_login(session)
         if logged:
@@ -659,7 +746,7 @@ def main():
             print("  -> Cookie 已过期")
             html = None
     else:
-        print("[1] 未找到可用 Cookie")
+        print("[1] 未找到可用 Cookie" if not args.force_login else "[1] 已跳过 Cookie（--force-login）")
 
     # 2) Cookie 不可用 -> 账号密码登录
     if html is None:
@@ -681,14 +768,14 @@ def main():
         logged, html = verify_login(session)
         if not logged:
             print("[FAIL] 登录后首页校验未通过")
+            send_notification("[签到失败] 登录校验", f"时间:{now}\n错误:登录后首页 discuz_uid 仍为 0")
             sys.exit(1)
 
     # 3) 签到
     print("[3] 检查签到状态 ...")
     if check_already_signed(html):
         print("[OK] 今日已签到，无需重复操作")
-        send_notification(f"[签到成功] {args.mode}",
-                          f"时间:{now}\n状态:今日已签到")
+        send_notification(f"[签到成功] {args.mode}", f"时间:{now}\n状态:今日已签到")
         sys.exit(0)
     print("  -> 今日尚未签到，执行签到 ...")
 
@@ -703,12 +790,10 @@ def main():
     success, message = parse_result(text)
     if success:
         print(f"[OK] {message}")
-        send_notification(f"[签到成功] {args.mode}",
-                          f"时间:{now}\n结果:{message}")
+        send_notification(f"[签到成功] {args.mode}", f"时间:{now}\n结果:{message}")
     else:
         print(f"[FAIL] {message}")
-        send_notification(f"[签到失败] {args.mode}",
-                          f"时间:{now}\n结果:{message}")
+        send_notification(f"[签到失败] {args.mode}", f"时间:{now}\n结果:{message}")
         sys.exit(1)
 
 
