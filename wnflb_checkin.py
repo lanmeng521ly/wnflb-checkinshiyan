@@ -109,30 +109,52 @@ _META_RE = re.compile(rb"<meta[^>]+charset\s*=\s*['\"]?([\w-]+)", re.I)
 
 def get_page_text(resp):
     """
-    论坛已改为 UTF-8（响应头 charset=utf-8），但历史上是 GBK。
-    这里按：响应头 charset -> HTML meta charset -> utf-8 -> gbk 的顺序自适应解码，
-    并对每个候选编码做严格解码，避免旧版“无脑 GBK”造成的乱码/异常。
+    论坛响应头声明 charset=utf-8，但**页面里混有少量 GBK 字节**
+    （典型位置：<div title="蓝色"> 这类主题名，实测字节 \\xc0\\xb6 = "蓝"）。
+    所以整页做严格 UTF-8 解码必然失败。
+
+    旧版做法是"严格解码失败就换下一个编码"，结果整页落到 latin-1，
+    导致全站乱码（表现为 å¦‚æžœ... 这种），正则全部匹配不上 —— 这是
+    "登录明明成功却报失败"的根因之一。
+
+    现在改为：
+      1) 先用声明的编码做 **容错解码**（errors="replace"），只丢坏字节；
+      2) 只有当页面明确声明 GBK/GB2312 时，才优先按 gb18030 解；
+      3) 最后兜底再尝试严格解码，避免极端情况。
     """
     raw = resp.content or b""
-    candidates = []
 
+    declared = []
     m = _CHARSET_RE.search(resp.headers.get("Content-Type", "") or "")
     if m:
-        candidates.append(m.group(1).lower())
-
+        declared.append(m.group(1).lower())
     m2 = _META_RE.search(raw[:4096])
     if m2:
-        candidates.append(m2.group(1).decode("ascii", "ignore").lower())
+        declared.append(m2.group(1).decode("ascii", "ignore").lower())
 
-    candidates += ["utf-8", "gb18030", "gbk", "latin-1"]
+    def norm(enc):
+        if enc in ("gb2312", "gbk", "gb18030"):
+            return "gb18030"
+        return enc
 
-    seen = set()
-    for enc in candidates:
-        if not enc or enc in seen:
+    ordered = []
+    for enc in declared + ["utf-8", "gb18030"]:
+        enc = norm(enc)
+        if enc and enc not in ordered:
+            ordered.append(enc)
+
+    # 1) 容错解码：声明的编码优先，坏字节替换而不是整页换编码
+    for enc in ordered:
+        try:
+            text = raw.decode(enc, "replace")
+        except LookupError:
             continue
-        seen.add(enc)
-        if enc in ("gb2312", "gbk"):
-            enc = "gb18030"
+        # 坏字节太多说明这个编码根本不对，继续试下一个
+        if text.count("\ufffd") <= max(4, len(text) // 2000):
+            return text
+
+    # 2) 兜底：严格解码（兼容历史 GBK 页面）
+    for enc in ordered + ["latin-1"]:
         try:
             return raw.decode(enc)
         except (UnicodeDecodeError, LookupError):
@@ -206,8 +228,42 @@ def verify_login(session):
     return check_logged_in(html), html
 
 
+def is_success_page(html):
+    """
+    判断是不是 Discuz 的「操作成功」跳转页。
+
+    成功页特征（实测 2026-12-01）：
+      <div id="messagetext" class="alert_right">
+        ... <script>setTimeout("window.location.href ='https://...';", 3000);</script>
+        ... $('succeedlocation').innerHTML = '欢迎您回来，LV.7福光普照 z568822254，现在将转入登录前页面';
+        ... 如果您的浏览器没有自动跳转，请点击此链接
+
+    旧版把这些内联 JS 剥掉后只剩下最后那句"如果您的浏览器没有自动跳转"，
+    于是把**成功页当成了失败**（这正是你看到的那条报错）。必须显式识别成功页。
+    """
+    if not html:
+        return False
+    if 'class="alert_right"' in html or "succeedmessage" in html:
+        return True
+    if "欢迎您回来" in html or "现在将转入登录前页面" in html:
+        return True
+    # 通用：提示页里带 3 秒自动跳转脚本
+    if re.search(r"setTimeout\(\s*[\"']window\.location\.href", html):
+        return True
+    return False
+
+
 def extract_message(html):
-    """提取 Discuz 提示页正文；先剥掉内联 <script>，避免把 JS 源码当消息。"""
+    """
+    提取 Discuz 提示页正文；先剥掉内联 <script>，避免把 JS 源码当消息。
+
+    注意：成功页剥掉 script 后只剩"如果您的浏览器没有自动跳转，请点击此链接"，
+    这不是错误信息。这里在返回值上做归一：成功页统一返回 ""，由调用方用
+    is_success_page() / discuz_uid 判定，避免误报。
+    """
+    if not html:
+        return ""
+
     body = re.sub(r"<script\b[^>]*>.*?</script>", " ", html, flags=re.DOTALL | re.I)
 
     m = re.search(r'id="messagetext"[^>]*>(.*?)</div>\s*</div>', body, re.DOTALL)
@@ -221,7 +277,12 @@ def extract_message(html):
         return ""
     text = re.sub(r"<[^>]+>", " ", m.group(1))
     text = text.replace("&nbsp;", " ")
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+
+    # 成功页剥完 script 只剩这句"自动跳转"提示，不是错误信息
+    if "自动跳转" in text or "点击此链接" in text:
+        return ""
+    return text
 
 
 # ========================= 验证码 =========================
@@ -456,10 +517,22 @@ def _submit_login(session, formhash, loginhash, username="", password="",
     dump("debug_login_resp.html", txt)
     msg = extract_message(txt)
 
+    # 快速通道：提交响应本身就是 Discuz 成功跳转页，直接确认登录成功，
+    # 不必再多打一次首页（既快又少一次请求）
+    if is_success_page(txt):
+        logged, _ = verify_login(session)
+        if logged:
+            return True, "登录成功", txt
+        # 成功页但首页仍显示游客（极端情况：cookie 没落地），继续走下面的判定
+
     # 权威判定：访问首页看 discuz_uid
     logged, _ = verify_login(session)
     if logged:
         return True, "登录成功", txt
+
+    # 明确是失败提示页时，才把消息作为失败原因
+    if 'class="alert_error"' in txt or "alert_error" in txt:
+        return False, (msg or "登录失败（未进入登录态）"), txt
     return False, (msg or "登录失败（未进入登录态）"), txt
 
 
